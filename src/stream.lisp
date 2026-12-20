@@ -13,7 +13,7 @@
 ;;;; goes out (%ENCODE-BLOCK).
 ;;;;
 ;;;; Memory per encoder: a buffer of up to twice the window, plus a hash
-;;;; table of 2^HASH-LOG fixnums.
+;;;; table of HASH-WAYS * 2^HASH-LOG fixnums.
 
 (in-package #:zstd-pure)
 
@@ -29,8 +29,10 @@
   ;; History, then the bytes being compressed: BUF[0:FILL].
   (buf (u:make-octets 0) :type u:octets)
   (fill 0 :type fixnum)
-  ;; Stream positions, absolute, of 4-byte sequences, by hash; -1 for none.
+  ;; Stream positions, absolute, of 4-byte sequences: HASH-WAYS per hash,
+  ;; the latest first; -1 for none.
   (hash-log 12 :type (integer 8 20))
+  (hash-ways 2 :type (member 1 2 4))
   (table nil :type (or null (simple-array fixnum (*))))
   ;; The stream position of BUF[0], and of BUF[FILL].
   (base 0 :type fixnum)
@@ -44,16 +46,21 @@
   (header-sent nil)
   (finished nil))
 
-(defun make-stream-encoder (&key (window-log 15) (hash-log 12))
+(defun make-stream-encoder (&key (window-log 15) (hash-log 12) (hash-ways 2))
   "A streaming encoder whose matches reach back at most 2^WINDOW-LOG bytes.
-A decoder needs that much memory; 15 is a 32 KiB window."
+A decoder needs that much memory; 15 is a 32 KiB window.  The match finder
+keeps HASH-WAYS (1, 2 or 4) positions for each of 2^HASH-LOG hashes and
+takes the longest match among them: more ways find more matches, at some
+speed and 8 bytes a position."
   (check-type window-log (integer 10 30))
   (check-type hash-log (integer 8 20))
+  (check-type hash-ways (member 1 2 4))
   (%make-stream-encoder :window-log window-log
                         :window-size (ash 1 window-log)
                         :hash-log hash-log
-                        :table (make-array (ash 1 hash-log) :element-type 'fixnum
-                                                            :initial-element -1)))
+                        :hash-ways hash-ways
+                        :table (make-array (* hash-ways (ash 1 hash-log)) :element-type 'fixnum
+                                                                          :initial-element -1)))
 
 (defun %stream-frame-header (out window-log)
   "A frame header for a stream: no content size, no checksum, and a window
@@ -109,7 +116,8 @@ far decodes without waiting for more."
                      do (let* ((lits (stream-encoder-lits enc))
                                (rep (copy-seq (block-state-rep (stream-encoder-state enc))))
                                (seqs (%match buf bs be base (stream-encoder-table enc)
-                                             (stream-encoder-hash-log enc) window lits rep)))
+                                             (stream-encoder-hash-log enc) window lits rep
+                                             (stream-encoder-hash-ways enc))))
                           (%encode-block (stream-encoder-state enc) rep buf bs be lits seqs
                                          out nil (stream-encoder-payload enc))))
                (setf (stream-encoder-fill enc) (+ fill count))

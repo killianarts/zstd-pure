@@ -111,15 +111,15 @@ to the inputs so far, and the finished stream decodes to all of them."
     (equalp (z:decompress (cat-octets (reverse (cons (z:compress-finish enc) sent))))
             (cat-octets inputs))))
 
-(defun match-offsets (buf window-log)
+(defun match-offsets (buf window-log &optional (ways 1))
   "The offsets of the stream matcher's sequences over BUF, resolved through
 the decoder's repeat-offset rules."
   (let* ((rep (make-array 3 :element-type 'fixnum :initial-contents '(1 4 8)))
          (seqs (z::%match buf 0 (length buf) 0
-                          (make-array 4096 :element-type 'fixnum :initial-element -1) 12
+                          (make-array (* ways 4096) :element-type 'fixnum :initial-element -1) 12
                           (ash 1 window-log)
                           (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)
-                          (copy-seq rep))))
+                          (copy-seq rep) ways)))
     (mapcar (lambda (seq) (z::resolve-offset rep (second seq) (first seq))) seqs)))
 
 (defun test-stream ()
@@ -148,6 +148,14 @@ the decoder's repeat-offset rules."
           (ignore-errors
            (every (lambda (off) (<= off 1024)) (match-offsets buf 10)))))
     (rt "hash-log 8" (loop for s from 1 to 4 collect (text-octets s 5000)) :hash-log 8)
+    (dolist (ways '(1 2 4))
+      (rt (format nil "hash-ways ~d" ways) (loop for s from 1 to 4 collect (text-octets s 5000))
+          :hash-ways ways)
+      (let* ((r (random-octets 5 2000)) (buf (cat-octets (list r r))))
+        (ok (format nil "window-log 10, hash-ways ~d: no offset beyond 1024" ways)
+            (ignore-errors (every (lambda (off) (<= off 1024)) (match-offsets buf 10 ways))))))
+    (ok "hash-ways 3 is refused"
+        (handler-case (progn (z:make-stream-encoder :hash-ways 3) nil) (error () t)))
     (let ((v (make-array 70000 :element-type '(unsigned-byte 8))))
       (dotimes (i 70000) (setf (aref v i) (if (< (mod i 7) 5) 97 (mod i 256))))
       (rt "mixed-70k, split" (list (subseq v 0 30000) (subseq v 30000))))

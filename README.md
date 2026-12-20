@@ -39,8 +39,10 @@ HTTP chunked or server-sent events. `make-stream-encoder` starts one frame;
 each `compress-flush` returns blocks that decode at once, so a reader sees
 every part as soon as it is sent. Matches reach back into earlier parts, up
 to the window you choose (`:window-log`, default 15, a 32 KiB window), so
-repeated content across parts costs a few bytes. Repeat offsets and the
-Huffman table carry across parts, as the decoder carries them.
+repeated content across parts costs a few bytes. The match finder keeps two
+positions per hash and takes the longer match (`:hash-ways`: 1, 2 or 4).
+Repeat offsets and the Huffman table carry across parts, as the decoder
+carries them.
 `compress-finish` ends the frame. Verified: each prefix of flushes decodes here and under libzstd (the
 `zstd` CLI), at windows 2^10 and 2^15.
 

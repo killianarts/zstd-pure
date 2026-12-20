@@ -76,42 +76,54 @@ that names OFF, given the repeat offsets REP, or else OFF + 3."
                (- shift))
           mask))
 
-(defun %match (buf start end base table hash-log window lits rep)
+(defun %match (buf start end base table hash-log window lits rep &optional (ways 1))
   "Greedy LZ77 over BUF[START:END], where BUF[0:START] is history and BUF[0]
-is stream position BASE.  TABLE maps 4-byte hashes (HASH-LOG bits) to stream
-positions; matches reach back at most WINDOW bytes, history included.  At
-each position the repeat offset comes first, then the hash table.  REP, the
-decoder's repeat offsets, is updated as the decoder will update it.  The
-literals go to LITS.  Returns a list of (litlen offbase matchlen)."
+is stream position BASE.  TABLE maps 4-byte hashes (HASH-LOG bits) to WAYS
+stream positions each, the latest first; matches reach back at most WINDOW
+bytes, history included.  At each position the repeat offset comes first,
+then the longest match the hash table offers.  REP, the decoder's repeat
+offsets, is updated as the decoder will update it.  The literals go to LITS.
+Returns a list of (litlen offbase matchlen)."
   (declare (type u:octets buf) (type fixnum start end base hash-log window)
            (type (simple-array fixnum (*)) table) (type (simple-array fixnum (3)) rep)
            (optimize speed))
   (let ((shift (- 32 hash-log)) (mask (1- (ash 1 hash-log)))
         (seqs '()) (i start) (litstart start))
-    (declare (type fixnum shift mask i litstart))
+    (declare (type fixnum shift mask i litstart) (type (integer 1 4) ways))
     (setf (fill-pointer lits) 0)
     (flet ((same4 (a b)
              (declare (type fixnum a b))
              (and (= (aref buf a) (aref buf b)) (= (aref buf (+ a 1)) (aref buf (+ b 1)))
                   (= (aref buf (+ a 2)) (aref buf (+ b 2))) (= (aref buf (+ a 3)) (aref buf (+ b 3))))))
       (loop while (<= (+ i +min-match+) end) do
-        (let* ((h (%hash buf i shift mask))
-               (cand (aref table h))                     ; absolute
+        (let* ((h (* ways (%hash buf i shift mask)))
                (here (+ base i))
                (ll (- i litstart))
                (r (if (plusp ll) (aref rep 0) (aref rep 1)))   ; repeat code 1
-               (c (- i r)))                              ; in BUF
-          (declare (type fixnum h cand here ll r c))
+               (c (- i r))                               ; in BUF
+               (ml 0))
+          (declare (type fixnum h here ll r c ml))
+          (flet ((extend (c) (declare (type fixnum c))
+                   (let ((ml +min-match+)) (declare (type fixnum ml))
+                     (loop while (and (< (+ i ml) end) (= (aref buf (+ c ml)) (aref buf (+ i ml))))
+                           do (incf ml))
+                     ml)))
+            (declare (inline extend))
+            (if (and (<= r window) (>= c 0) (same4 c i))
+                (setf ml (extend c))
+                (progn
+                  (setf c -1)
+                  (dotimes (w ways)
+                    (let* ((cand (aref table (+ h w))) (cc (- cand base)))
+                      (declare (type fixnum cand cc))
+                      (when (and (>= cand base) (< cc i) (<= (- here cand) window) (same4 cc i))
+                        (let ((l (extend cc)))
+                          (when (> l ml) (setf ml l c cc)))))))))
+          (loop for w of-type fixnum from (1- ways) downto 1
+                do (setf (aref table (+ h w)) (aref table (+ h w -1))))
           (setf (aref table h) here)
-          (unless (and (<= r window) (>= c 0) (same4 c i))
-            (setf c (- cand base))
-            (unless (and (>= cand base) (< c i) (<= (- here cand) window) (same4 c i))
-              (setf c -1)))
           (if (>= c 0)
-              (let ((ml +min-match+))
-                (declare (type fixnum ml))
-                (loop while (and (< (+ i ml) end) (= (aref buf (+ c ml)) (aref buf (+ i ml))))
-                      do (incf ml))
+              (progn
                 (out-append lits buf litstart i)
                 (let ((offbase (%offbase rep (- i c) ll)))
                   (push (list ll offbase ml) seqs)
@@ -120,14 +132,18 @@ literals go to LITS.  Returns a list of (litlen offbase matchlen)."
                 ;; position and the last few are enough.
                 (let ((stop (min (+ i ml) (- end +min-match+ -1))))
                   (declare (type fixnum stop))
-                  (if (> ml 32)
-                      (progn
-                        (loop for k of-type fixnum from (1+ i) below stop by 4
-                              do (setf (aref table (%hash buf k shift mask)) (+ base k)))
-                        (loop for k of-type fixnum from (max (1+ i) (- stop 3)) below stop
-                              do (setf (aref table (%hash buf k shift mask)) (+ base k))))
-                      (loop for k of-type fixnum from (1+ i) below stop
-                            do (setf (aref table (%hash buf k shift mask)) (+ base k)))))
+                  (flet ((ins (k) (declare (type fixnum k))
+                           (let ((hh (* ways (%hash buf k shift mask))))
+                             (declare (type fixnum hh))
+                             (loop for w of-type fixnum from (1- ways) downto 1
+                                   do (setf (aref table (+ hh w)) (aref table (+ hh w -1))))
+                             (setf (aref table hh) (+ base k)))))
+                    (declare (inline ins))
+                    (if (> ml 32)
+                        (progn
+                          (loop for k of-type fixnum from (1+ i) below stop by 4 do (ins k))
+                          (loop for k of-type fixnum from (max (1+ i) (- stop 3)) below stop do (ins k)))
+                        (loop for k of-type fixnum from (1+ i) below stop do (ins k)))))
                 (incf i ml)
                 (setf litstart i))
               (incf i))))
