@@ -7,19 +7,26 @@
 
 (in-package #:zstd-pure)
 
-(defstruct (bw (:constructor make-bw))
-  (bytes (make-array 64 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-  (acc 0 :type integer) (nbits 0 :type fixnum))
+(defstruct (bw (:constructor make-bw (&optional (bytes (make-array 64 :element-type '(unsigned-byte 8)
+                                                                      :adjustable t :fill-pointer 0)))))
+  (bytes nil)
+  ;; Fewer than 8 bits wait here between calls.
+  (acc 0 :type (unsigned-byte 40)) (nbits 0 :type (integer 0 40)))
 
 (defun bw-add (bw value n)
-  "Append the low N bits of VALUE (LSB-first)."
+  "Append the low N bits of VALUE (LSB-first); N is at most 32."
+  (declare (type bw bw) (type (unsigned-byte 62) value) (type (integer 0 32) n)
+           (optimize speed))
   (when (plusp n)
-    (setf (bw-acc bw) (logior (bw-acc bw) (ash (logand value (1- (ash 1 n))) (bw-nbits bw))))
-    (incf (bw-nbits bw) n)
-    (loop while (>= (bw-nbits bw) 8) do
-      (vector-push-extend (logand (bw-acc bw) #xff) (bw-bytes bw))
-      (setf (bw-acc bw) (ash (bw-acc bw) -8))
-      (decf (bw-nbits bw) 8))))
+    (let ((acc (logior (bw-acc bw) (ash (logand value (1- (ash 1 n))) (bw-nbits bw))))
+          (nbits (+ (bw-nbits bw) n))
+          (bytes (bw-bytes bw)))
+      (declare (type (unsigned-byte 40) acc) (type (integer 0 40) nbits))
+      (loop while (>= nbits 8) do
+        (vector-push-extend (logand acc #xff) bytes)
+        (setf acc (ash acc -8))
+        (decf nbits 8))
+      (setf (bw-acc bw) acc (bw-nbits bw) nbits))))
 
 (defun bw-finish (bw)
   "Write the 1-bit sentinel and flush the final (partial) byte.  Returns OCTETS."

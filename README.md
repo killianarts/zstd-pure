@@ -24,24 +24,28 @@ identically. The FSE table build also matches the format spec's Appendix A
 reference tables exactly.
 
 **Compressor** ✅ — `zstd-pure:compress` produces valid zstd frames: a greedy
-LZ77 match finder yields sequences with raw literals, FSE-coded with the
-predefined tables (plus an FSE *encoder*, the reverse bit writer, and raw/RLE
-fallback for incompressible blocks); optional XXH64 checksum. It's correctness-
-and interop-first, not a ratio champion. Verified: **150 fuzz cases** (random
-sizes incl. block boundaries, checksums) all round-trip through *both* this
-library and libzstd.
+LZ77 match finder, which tries the last offset first, yields sequences whose
+offsets go as repeat codes when they can, FSE-coded with the predefined
+tables (plus an FSE *encoder* and the reverse bit writer). Literals are
+**Huffman-coded** when that is smaller (1 or 4 streams; direct or
+FSE-compressed weights; or the previous block's table), else raw or RLE;
+incompressible blocks go raw. Optional XXH64 checksum. It's correctness- and
+interop-first, not a ratio champion. Verified: **382 fuzz cases** (text,
+UTF-8, binary, few-symbol, block boundaries, a raw block between compressed
+ones) all round-trip through *both* this library and libzstd.
 
 **Streaming compressor** ✅ — for a response that is sent in parts, such as
 HTTP chunked or server-sent events. `make-stream-encoder` starts one frame;
 each `compress-flush` returns blocks that decode at once, so a reader sees
 every part as soon as it is sent. Matches reach back into earlier parts, up
 to the window you choose (`:window-log`, default 15, a 32 KiB window), so
-repeated content across parts costs a few bytes. `compress-finish` ends the
-frame. Verified: each prefix of flushes decodes here and under libzstd (the
+repeated content across parts costs a few bytes. Repeat offsets and the
+Huffman table carry across parts, as the decoder carries them.
+`compress-finish` ends the frame. Verified: each prefix of flushes decodes here and under libzstd (the
 `zstd` CLI), at windows 2^10 and 2^15.
 
-Not yet: dictionaries, and entropy-coded literals / repeat-offset matching in the
-compressor (would improve ratio).
+Not yet: dictionaries, and FSE tables built for the data in the compressor
+(it uses the predefined ones).
 
 ## Layout
 
@@ -53,6 +57,7 @@ src/
   frame      frame header parsing
   fse        Finite State Entropy (tANS): distribution decode, table build, states
   huffman    Huffman tree description + 1-/4-stream coded decode
+  huff-encode Huffman-coded literals for the compressor
   block      raw/RLE + compressed block (literals + sequences + LZ77 execution)
   decode     top-level frame loop + checksum/size verification
   stream     streaming compressor: one frame, flushed on demand

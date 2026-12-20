@@ -35,6 +35,11 @@ implied weight already appended), build a HUFF-TABLE."
 (defun read-huffman-tree (r)
   "Parse a Huffman_Tree_Description from byte reader R (advancing it).
 Returns a HUFF-TABLE."
+  (multiple-value-call #'%weights->table (read-huffman-weights r)))
+
+(defun read-huffman-weights (r)
+  "Parse a Huffman_Tree_Description from byte reader R (advancing it).
+Returns (values weights nweights), the last, implied weight included."
   (let ((header (u:r-u8 r))
         (weights (make-array 256 :element-type 'fixnum :initial-element 0))
         (nweights 0))
@@ -70,7 +75,7 @@ Returns a HUFF-TABLE."
              (left (- (ash 1 max-bits) sum)))
         (setf (aref weights nweights) (integer-length left))  ; log2(left)+1
         (incf nweights)))
-    (%weights->table weights nweights)))
+    (values weights nweights)))
 
 (defun huff-decode-into (table br dst start count)
   "Decode COUNT Huffman symbols from reverse reader BR into DST starting at START."

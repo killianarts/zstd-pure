@@ -24,6 +24,7 @@
      (:file "block")         ; blocks: raw/RLE + compressed (literals + sequences + execution)
      (:file "bitwrite")      ; encoder bit writer (BIT_CStream)
      (:file "fse-encode")    ; FSE encoding tables + encode state machine
+     (:file "huff-encode")   ; Huffman-coded literals
      (:file "compress")      ; the compressor (LZ77 + FSE-coded sequences)
      (:file "stream")        ; streaming compressor with per-call flush
      (:file "decode"))))     ; top-level decompress entry

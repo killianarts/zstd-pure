@@ -7,6 +7,11 @@
 ;;;; up to the window, so repeated content across flushes compresses well.
 ;;;; COMPRESS-FINISH ends the frame with an empty last block.
 ;;;;
+;;;; Repeat offsets and the Huffman table carry from block to block, flushes
+;;;; included, as the decoder carries them.  A raw block leaves them alone,
+;;;; so the encoder keeps its updated copies only when a compressed block
+;;;; goes out (%ENCODE-BLOCK).
+;;;;
 ;;;; Memory per encoder: a buffer of up to twice the window, plus a hash
 ;;;; table of 2^HASH-LOG fixnums.
 
@@ -30,6 +35,9 @@
   ;; The stream position of BUF[0], and of BUF[FILL].
   (base 0 :type fixnum)
   (position 0 :type fixnum)
+  ;; The decoder's repeat offsets and Huffman table, as of the last
+  ;; compressed block.
+  (state (make-block-state) :type block-state)
   ;; Scratch for one block, reused: its literals and its payload.
   (lits (make-array 256 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
   (payload (make-array 256 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
@@ -53,89 +61,6 @@ descriptor instead of the single-segment flag."
   (%push-uint out +zstd-magic+ 4)
   (vector-push-extend 0 out)                            ; FHD: all flags clear
   (vector-push-extend (ash (- window-log 10) 3) out))   ; Window_Descriptor
-
-(declaim (inline %stream-hash))
-(defun %stream-hash (b i shift mask)
-  (declare (type u:octets b) (type fixnum i shift mask)
-           (optimize speed (safety 0)))
-  (logand (ash (logand (* (logior (aref b i) (ash (aref b (+ i 1)) 8)
-                                  (ash (aref b (+ i 2)) 16) (ash (aref b (+ i 3)) 24))
-                          2654435761)
-                       #xFFFFFFFF)
-               (- shift))
-          mask))
-
-(defun %stream-match (enc buf start end base)
-  "Greedy LZ77 over BUF[START:END], where BUF[0:START] is history and BUF[0]
-is stream position BASE.  Matches may start anywhere in the window, history
-included.  Returns (values literals seqs) as MATCH-BLOCK does; LITERALS is
-ENC's scratch vector, valid until the next call."
-  (declare (type u:octets buf) (type fixnum start end base)
-           (optimize speed))
-  (let* ((table (stream-encoder-table enc))
-         (hash-log (stream-encoder-hash-log enc))
-         (shift (- 32 hash-log))
-         (mask (1- (ash 1 hash-log)))
-         (window (stream-encoder-window-size enc))
-         (lits (stream-encoder-lits enc))
-         (seqs '()) (i start) (litstart start))
-    (declare (type (simple-array fixnum (*)) table) (type fixnum shift mask window i litstart))
-    (setf (fill-pointer lits) 0)
-    (flet ((same4 (a b)
-             (declare (type fixnum a b))
-             (and (= (aref buf a) (aref buf b)) (= (aref buf (+ a 1)) (aref buf (+ b 1)))
-                  (= (aref buf (+ a 2)) (aref buf (+ b 2))) (= (aref buf (+ a 3)) (aref buf (+ b 3))))))
-      (loop while (<= (+ i +min-match+) end) do
-        (let* ((h (%stream-hash buf i shift mask))
-               (cand (aref table h))                     ; absolute
-               (here (+ base i))
-               (c (- cand base)))                        ; in BUF
-          (declare (type fixnum h cand here c))
-          (setf (aref table h) here)
-          (if (and (>= cand base) (< c i) (<= (- here cand) window) (same4 c i))
-              (let ((ml +min-match+))
-                (declare (type fixnum ml))
-                (loop while (and (< (+ i ml) end) (= (aref buf (+ c ml)) (aref buf (+ i ml))))
-                      do (incf ml))
-                (out-append lits buf litstart i)
-                (push (list (- i litstart) (- i c) ml) seqs)
-                ;; Index the matched bytes; inside a long match, every 4th
-                ;; position and the last few are enough.
-                (let ((stop (min (+ i ml) (- end +min-match+ -1))))
-                  (declare (type fixnum stop))
-                  (if (> ml 32)
-                      (progn
-                        (loop for k of-type fixnum from (1+ i) below stop by 4
-                              do (setf (aref table (%stream-hash buf k shift mask)) (+ base k)))
-                        (loop for k of-type fixnum from (max (1+ i) (- stop 3)) below stop
-                              do (setf (aref table (%stream-hash buf k shift mask)) (+ base k))))
-                      (loop for k of-type fixnum from (1+ i) below stop
-                            do (setf (aref table (%stream-hash buf k shift mask)) (+ base k)))))
-                (incf i ml)
-                (setf litstart i))
-              (incf i))))
-      (out-append lits buf litstart end))
-    (values lits (nreverse seqs))))
-
-(defun %stream-block (enc buf bs be lits seqs out)
-  "Append to OUT a non-last block for BUF[BS:BE]: compressed from LITS and
-SEQS, or raw when that is no smaller."
-  (let ((blen (- be bs))
-        (payload (stream-encoder-payload enc)))
-    (setf (fill-pointer payload) 0)
-    (%write-literals-header payload (length lits))
-    (out-append payload lits 0 (length lits))
-    (if (null seqs)
-        (vector-push-extend 0 payload)
-        (let ((bits (%encode-sequences seqs)))
-          (%num-seq-bytes payload (length seqs))
-          (vector-push-extend 0 payload)                ; all Predefined
-          (out-append payload bits 0 (length bits))))
-    (if (< (fill-pointer payload) blen)
-        (progn (%push-uint out (logior (ash 2 1) (ash (fill-pointer payload) 3)) 3)
-               (out-append out payload 0 (fill-pointer payload)))
-        (progn (%push-uint out (logior (ash 0 1) (ash blen 3)) 3)
-               (out-append out buf bs be)))))
 
 (defun %stream-room (enc n)
   "Make room in ENC's buffer for N more bytes (N <= the window): grow it, up to
@@ -181,8 +106,12 @@ far decodes without waiting for more."
                (replace buf input :start1 fill :start2 from :end2 (+ from count))
                (loop for bs from fill below (+ fill count) by block-max
                      for be = (min (+ fill count) (+ bs block-max))
-                     do (multiple-value-bind (lits seqs) (%stream-match enc buf bs be base)
-                          (%stream-block enc buf bs be lits seqs out)))
+                     do (let* ((lits (stream-encoder-lits enc))
+                               (rep (copy-seq (block-state-rep (stream-encoder-state enc))))
+                               (seqs (%match buf bs be base (stream-encoder-table enc)
+                                             (stream-encoder-hash-log enc) window lits rep)))
+                          (%encode-block (stream-encoder-state enc) rep buf bs be lits seqs
+                                         out nil (stream-encoder-payload enc))))
                (setf (stream-encoder-fill enc) (+ fill count))
                (incf (stream-encoder-position enc) count)))
     (u:to-octets out)))
